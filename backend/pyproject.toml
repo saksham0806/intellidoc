@@ -1,0 +1,39 @@
+[project]
+name = "intellidoc-api"
+version = "0.1.0"
+description = "Laptop-first retrieval-augmented generation API"
+requires-python = ">=3.12, <3.15"
+dependencies = [
+    "docling>=2.100,<3",
+    "fastapi>=0.115,<1",
+    "openai>=2,<3",
+    "python-multipart>=0.0.20,<1",
+    "torch>=2,<3",
+    "torchvision<1",
+    "uvicorn>=0.30,<1",
+    "weaviate-client>=4.16,<5",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2,<3",
+    "pytest>=8,<10",
+    "ruff>=0.12,<1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.uv]
+cache-dir = "../local_cache/uv"
+
+# Use CPU wheels for Docling on Linux and Windows. macOS wheels come from PyPI.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -1,0 +1,28 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #263a34;
+  background: #f5f5ef;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+
+.workspace {
+  width: min(100% - 48px, 520px);
+  margin: 12vh auto;
+  padding: 32px;
+  background: #fff;
+  border: 1px solid #dfe4dc;
+  border-radius: 12px;
+}
+
+h1 { margin: 0 0 24px; font-size: 28px; letter-spacing: -.03em; }
+.status { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
+.status-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #a98043; }
+.status--connected .status-dot { background: #3c7956; }
+.status--unavailable .status-dot { background: #a3564a; }
+p { margin: 12px 0 0; color: #52655a; font-size: 14px; line-height: 1.5; }
+a { display: inline-block; margin-top: 24px; color: #285e45; font-weight: 600; }
+a:focus-visible { outline: 2px solid #285e45; outline-offset: 4px; }
