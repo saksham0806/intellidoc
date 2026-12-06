@@ -1,7 +1,13 @@
+import asyncio
+from types import SimpleNamespace
+
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from app.ingestion import IngestionError
+from app import ingestion_api
 from app.ingestion_api import ingestion_error_handler, router
 
 
@@ -30,6 +36,25 @@ class FakeIngestions:
     def delete(self, set_id):
         self.status(set_id)
         self.active = False
+
+
+@pytest.mark.parametrize("override", [None, "1", ""])
+def test_upload_limit_uses_config_and_environment(monkeypatch, override):
+    monkeypatch.setattr(ingestion_api, "get_config", lambda: SimpleNamespace(max_upload_bytes=2))
+    if override is None:
+        monkeypatch.delenv("INTELLIDOC_MAX_UPLOAD_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("INTELLIDOC_MAX_UPLOAD_BYTES", override)
+
+    async def receive():
+        return {"type": "http.request", "body": b"ok", "more_body": False}
+
+    request = Request({"type": "http", "method": "POST", "headers": [
+        (b"content-type", b"multipart/form-data; boundary=test")
+    ]}, receive)
+    with pytest.raises(IngestionError) as error:
+        asyncio.run(ingestion_api._upload_form(request, "files", True))
+    assert error.value.status == (503 if override == "" else 413 if override == "1" else 422)
 
 
 def make_client():

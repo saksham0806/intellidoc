@@ -3,18 +3,30 @@ from threading import Lock
 
 import weaviate
 
+from .config import get_config
 from .indexing import _collection_name
 
 _model_lock = Lock()
+
+
+def reranker_device() -> str:
+    import torch
+
+    configured = get_config().reranker_device
+    available = torch.cuda.is_available() if configured != "cpu" else False
+    if configured == "cuda" and not available:
+        raise RuntimeError("CUDA reranker was requested but CUDA is unavailable.")
+    return "cuda" if available else "cpu"
 
 
 @lru_cache(maxsize=1)
 def _model():
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+    device = reranker_device()
     name = "cross-encoder/ms-marco-MiniLM-L6-v2"
     tokenizer = AutoTokenizer.from_pretrained(name)
-    model = AutoModelForSequenceClassification.from_pretrained(name).to("cpu")
+    model = AutoModelForSequenceClassification.from_pretrained(name).to(device)
     model.eval()
     return tokenizer, model
 
@@ -35,7 +47,7 @@ def _scores(question: str, texts: list[str]) -> list[float]:
                     truncation=True,
                     max_length=512,
                     return_tensors="pt",
-                )
+                ).to(model.device)
                 scores.extend(model(**inputs).logits.reshape(-1).tolist())
         return scores
 

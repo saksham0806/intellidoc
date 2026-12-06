@@ -4,13 +4,14 @@ from openai import OpenAI, OpenAIError
 
 from .answer_prompt import answer_input, answer_instructions
 from .chat import Draft, GenerationError
+from .config import get_config
 
 
 class OpenAIAnswers:
     def generate(
         self, question: str, history: list[dict], passages: list[dict], *, allow_search: bool
     ) -> Draft:
-        model = os.environ.get("INTELLIDOC_OPENAI_MODEL", "").strip()
+        model = os.environ.get("INTELLIDOC_OPENAI_MODEL", get_config().openai_model).strip()
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         if not model or not api_key:
             raise GenerationError("OpenAI generation is not configured.")

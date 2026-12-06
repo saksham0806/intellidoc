@@ -1,0 +1,18 @@
+{
+  "embeddings_device": "cuda",
+  "reranker_device": "auto",
+  "chat_provider": "auto",
+  "ollama_host": "",
+  "ollama_model": "lc32-3.5-9b:latest",
+  "openai_model": "",
+  "max_upload_bytes": 67108864,
+  "_comments": {
+    "embeddings_device": "Choose cpu for ONNX embeddings or cuda for NVIDIA GPU embeddings. CUDA requires the NVIDIA Container Toolkit for Docker. Run python run.py services to apply.",
+    "reranker_device": "Choose auto to use CUDA when available, cpu to force CPU, or cuda to require NVIDIA GPU access on Linux x86-64.",
+    "chat_provider": "Choose ollama or openai explicitly. With auto, a nonblank Ollama host selects Ollama. A blank host selects OpenAI.",
+    "ollama_host": "Address of the Ollama server, for example http://localhost:11434. Explicit ollama mode uses that address by default when this field is blank. OLLAMA_HOST overrides this field.",
+    "ollama_model": "An installed Ollama model tag that supports structured outputs. INTELLIDOC_OLLAMA_MODEL overrides this field.",
+    "openai_model": "An OpenAI model ID that supports Structured Outputs. Leave blank when unused. INTELLIDOC_OPENAI_MODEL overrides this field. Keep OPENAI_API_KEY in backend/.env or the environment.",
+    "max_upload_bytes": "Positive whole number for the total PDF upload size including multipart overhead. 67108864 equals 64 MiB. INTELLIDOC_MAX_UPLOAD_BYTES overrides this field."
+  }
+}

@@ -117,6 +117,93 @@ def test_invalid_drafts_and_provider_failure_do_not_commit(setup):
     assert all(not call[1] for call in generator.calls)
 
 
+@pytest.mark.parametrize("cited", [True, False])
+def test_chat_recovers_incomplete_followup_without_search_query(tmp_path, monkeypatch, cited):
+    generator = Generator([
+        draft([("Form A is required.", ["a"])]) if cited else draft(unanswered=["Form"]),
+        Draft(parts=[DraftPart(text="Unverified claim", source_ids=["unknown"])],
+              unanswered=["Deadline"], search_query=None, prior_source_ids=["unknown"]),
+        draft([("Form A is due June 1.", ["b"])]),
+    ])
+    store = IngestionStore(
+        extract=lambda _: [("x", [1])], index=lambda *args: None,
+        delete_index=lambda _: None, staging_root=tmp_path, answer_generator=generator,
+    )
+    searches = []
+    fresh = [PASSAGE_B] + [
+        {"source": {"chunk_id": f"fresh-{i}", "document_id": "doc-b",
+                    "filename": "new.pdf", "pages": [i + 3]}, "text": f"Other fact {i}."}
+        for i in range(9)
+    ]
+
+    def search(_, question):
+        searches.append(question)
+        return {"chunks": [PASSAGE_A] if len(searches) == 1 else fresh}
+
+    monkeypatch.setattr("app.ingestion.retrieve_chunks", search)
+    try:
+        current = store.create([("one.pdf", BytesIO(b"pdf"))])
+        store._futures[0].result(timeout=5)
+        set_id = current["set_id"]
+        store.chat(set_id, "Which form is required?")
+        answer = store.chat(set_id, "When is it due?")
+
+        assert searches == ["Which form is required?", "When is it due?\nWhich form is required?"]
+        assert answer == {
+            "status": "complete",
+            "parts": [{"text": "Form A is due June 1.", "citations": [SOURCE_B]}],
+            "unanswered": [], "evidence": "searched",
+        }
+        assert len(generator.calls) == 3
+        assert generator.calls[1][3] is True
+        assert generator.calls[2][3] is False
+        assert generator.calls[2][2] == [PASSAGE_B, PASSAGE_A, *fresh[1:9]]
+        assert generator.calls[2][1] == store._history[:2]
+        assert len(store._history) == 4
+        assert store._history[-1]["content"] == answer
+    finally:
+        store.close()
+
+
+def test_chat_failure_log_identifies_the_step_without_private_text(tmp_path, monkeypatch, caplog):
+    store = IngestionStore(
+        extract=lambda _: [("x", [1])], index=lambda *args: None,
+        delete_index=lambda _: None, staging_root=tmp_path,
+        answer_generator=Generator([
+            draft([("Valid", ["a"])]),
+            draft([("Private model output", ["private source identifier"])]),
+        ]),
+    )
+
+    def unavailable(*_):
+        raise OSError("Private retrieval detail")
+
+    try:
+        current = store.create([("one.pdf", BytesIO(b"pdf"))])
+        store._futures[0].result(timeout=5)
+        set_id = current["set_id"]
+        question = "Private question"
+        monkeypatch.setattr("app.ingestion.retrieve_chunks", unavailable)
+        with pytest.raises(IngestionError) as error:
+            store.chat(set_id, question)
+        assert (error.value.status, error.value.message) == (503, "Chat is unavailable.")
+        assert f"set_id={set_id} turn=1" in caplog.text
+        assert "passage retrieval: OSError" in caplog.text
+
+        monkeypatch.setattr("app.ingestion.retrieve_chunks", lambda *_: {"chunks": [PASSAGE_A]})
+        assert store.chat(set_id, "Initial question")["status"] == "complete"
+        with pytest.raises(IngestionError) as error:
+            store.chat(set_id, question)
+        assert error.value.status == 503
+        assert f"set_id={set_id} turn=2" in caplog.text
+        assert "follow-up answer validation: Unknown citation." in caplog.text
+        assert len(store._history) == 2
+        for private in (question, "Private retrieval detail", "Private model output", "private source identifier"):
+            assert private not in caplog.text
+    finally:
+        store.close()
+
+
 def test_input_and_set_state(setup):
     store, client, url, _ = setup
     assert client.post("/api/ingestions/missing/chat", json={"question": "x"}).status_code == 404

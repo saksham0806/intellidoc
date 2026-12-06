@@ -66,6 +66,21 @@ def test_complete_answer_carries_context_and_sources(fake_openai):
     assert calls[0]["text_format"] is Draft
 
 
+def test_openai_model_configuration_and_environment_precedence(monkeypatch, fake_openai):
+    result, calls = fake_openai
+    result.output_parsed = Draft(parts=[], unanswered=["Not found"], search_query=None)
+    monkeypatch.setattr(openai_answers, "get_config", lambda: SimpleNamespace(openai_model="configured-model"))
+    monkeypatch.delenv("INTELLIDOC_OPENAI_MODEL", raising=False)
+    openai_answers.OpenAIAnswers().generate("q", [], [], allow_search=False)
+    assert calls[-1]["model"] == "configured-model"
+    monkeypatch.setenv("INTELLIDOC_OPENAI_MODEL", "env-model")
+    openai_answers.OpenAIAnswers().generate("q", [], [], allow_search=False)
+    assert calls[-1]["model"] == "env-model"
+    monkeypatch.setenv("INTELLIDOC_OPENAI_MODEL", "")
+    with pytest.raises(GenerationError):
+        openai_answers.OpenAIAnswers().generate("q", [], [], allow_search=False)
+
+
 def test_search_query_and_partial_answer_are_preserved(fake_openai):
     result, _ = fake_openai
     provider = openai_answers.OpenAIAnswers()

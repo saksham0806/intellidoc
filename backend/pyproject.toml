@@ -8,13 +8,18 @@ dependencies = [
     "fastapi>=0.115,<1",
     "openai>=2,<3",
     "python-multipart>=0.0.20,<1",
-    "torch>=2,<3",
-    "torchvision<1",
     "uvicorn>=0.30,<1",
     "weaviate-client>=4.16,<5",
 ]
 
+[project.optional-dependencies]
+cuda = [
+    "torch>=2,<3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torchvision<1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
 [dependency-groups]
+cpu = ["torch>=2,<3", "torchvision<1"]
 dev = [
     "httpx2>=2,<3",
     "pytest>=8,<10",
@@ -27,13 +32,26 @@ testpaths = ["tests"]
 
 [tool.uv]
 cache-dir = "../local_cache/uv"
+default-groups = ["cpu", "dev"]
+conflicts = [[{ group = "cpu" }, { extra = "cuda" }]]
 
-# Use CPU wheels for Docling on Linux and Windows. macOS wheels come from PyPI.
+# Select CPU wheels by default and CUDA 13 wheels for the optional Linux x86-64 profile.
 [tool.uv.sources]
-torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
-torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+torch = [
+    { index = "pytorch-cu130", extra = "cuda", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-cpu", group = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+torchvision = [
+    { index = "pytorch-cu130", extra = "cuda", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-cpu", group = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true

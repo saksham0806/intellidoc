@@ -54,6 +54,7 @@ For each strategy, cap the merged pool at **40 unique chunks per user question**
 ## Future work
 
 - OCR for scanned PDFs, with the same page-level citation checks.
+- Extract mathematical formulas from research PDFs and preserve their notation in retrieved passages. Verify with a paper that currently yields `formula-not-decoded` by asking for an equation and checking that the answer reproduces the full notation and cites the correct page.
 - User accounts and authentication, with separate access to each user's documents and conversations.
 - Saved, user-specific chat history and the ability to reopen previous conversations.
 

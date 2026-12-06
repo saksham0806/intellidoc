@@ -1,5 +1,8 @@
+import http.client
 import json
+import asyncio
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +11,83 @@ from app.chat import Draft, GenerationError
 from app.ingestion import IngestionStore
 from app.main import app
 from app.ollama_answers import OllamaAnswers
+
+
+@pytest.mark.parametrize(
+    ("provider", "env_host", "config_host", "expected_type", "expected_host"),
+    [
+        ("auto", None, "", "OpenAIAnswers", None),
+        ("auto", None, "http://configured:11434", "OllamaAnswers", "http://configured:11434"),
+        ("auto", "", "http://configured:11434", "OpenAIAnswers", None),
+        ("ollama", None, "", "OllamaAnswers", "http://localhost:11434"),
+        ("ollama", "http://env:11434", "http://configured:11434", "OllamaAnswers", "http://env:11434"),
+        ("openai", "http://env:11434", "http://configured:11434", "OpenAIAnswers", None),
+    ],
+)
+def test_provider_configuration_and_environment_precedence(
+    monkeypatch, provider, env_host, config_host, expected_type, expected_host
+):
+    import app.main as main
+
+    if env_host is None:
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    else:
+        monkeypatch.setenv("OLLAMA_HOST", env_host)
+    monkeypatch.setattr(main, "get_config", lambda: SimpleNamespace(
+        chat_provider=provider, ollama_host=config_host, reranker_device="auto"
+    ))
+
+    class Store:
+        def __init__(self, *, answer_generator, cleanup_indexes):
+            self.answer_generator = answer_generator
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main, "IngestionStore", Store)
+
+    async def check():
+        async with main.lifespan(main.app):
+            generator = main.app.state.ingestions.answer_generator
+            assert type(generator).__name__ == expected_type
+            if expected_host is not None:
+                assert generator.host == expected_host
+
+    asyncio.run(check())
+
+
+def test_explicit_cuda_is_checked_before_startup(monkeypatch):
+    import app.main as main
+
+    monkeypatch.setattr(main, "get_config", lambda: SimpleNamespace(
+        chat_provider="auto", ollama_host="", reranker_device="cuda"
+    ))
+    monkeypatch.setattr(main, "reranker_device", lambda: (_ for _ in ()).throw(
+        RuntimeError("CUDA reranker was requested but CUDA is unavailable.")
+    ))
+
+    async def check():
+        async with main.lifespan(main.app):
+            raise AssertionError("Startup must fail when CUDA is unavailable")
+
+    with pytest.raises(RuntimeError, match="CUDA.*unavailable"):
+        asyncio.run(check())
+
+
+def test_ollama_model_configuration_and_environment_precedence(monkeypatch, ollama_http):
+    from app import ollama_answers
+
+    calls, _ = ollama_http
+    monkeypatch.setattr(ollama_answers, "get_config", lambda: SimpleNamespace(ollama_model="configured:model"))
+    monkeypatch.delenv("INTELLIDOC_OLLAMA_MODEL", raising=False)
+    OllamaAnswers("localhost").generate("q", [], [], allow_search=False)
+    assert calls[-1]["body"]["model"] == "configured:model"
+    monkeypatch.setenv("INTELLIDOC_OLLAMA_MODEL", "env:model")
+    OllamaAnswers("localhost").generate("q", [], [], allow_search=False)
+    assert calls[-1]["body"]["model"] == "env:model"
+    monkeypatch.setenv("INTELLIDOC_OLLAMA_MODEL", "")
+    with pytest.raises(GenerationError):
+        OllamaAnswers("localhost").generate("q", [], [], allow_search=False)
 
 
 def test_startup_selects_ollama_without_openai_credentials(monkeypatch, tmp_path):
@@ -56,6 +136,8 @@ def ollama_http(monkeypatch):
             return result["status"]
 
         def read(self):
+            if "raw" in result:
+                return result["raw"]
             body = {"done": result["done"],
                     "message": {"role": result["role"], "content": result["content"]}}
             if "done_reason" in result:
@@ -70,7 +152,7 @@ def ollama_http(monkeypatch):
     return calls, result
 
 
-def test_ollama_endpoint_uses_context_and_citations(monkeypatch, tmp_path, ollama_http):
+def test_ollama_endpoint_uses_context_and_citations(monkeypatch, tmp_path, ollama_http, caplog):
     calls, result = ollama_http
     monkeypatch.setenv("OLLAMA_HOST", "localhost:11434")
     monkeypatch.setenv("OPENAI_API_KEY", "ignored")
@@ -100,7 +182,17 @@ def test_ollama_endpoint_uses_context_and_citations(monkeypatch, tmp_path, ollam
         assert client.post(url, json={"question": "Shorter?"}).json()["evidence"] == "reused"
         result["status"] = 503
         assert client.post(url, json={"question": "Failed?"}).status_code == 503
+        assert "Ollama returned HTTP 503." in caplog.text
         result["status"] = 200
+        original_content = result["content"]
+        result["content"] = json.dumps({"parts": [{"text": "Private answer", "source_ids": ["unknown"]}],
+                                        "unanswered": [], "search_query": None,
+                                        "prior_source_ids": []})
+        assert client.post(url, json={"question": "Private question?"}).status_code == 503
+        assert "Unknown citation." in caplog.text
+        assert "Private question?" not in caplog.text
+        assert "Private answer" not in caplog.text
+        result["content"] = original_content
         assert client.post(url, json={"question": "Retry?"}).status_code == 200
         assert searches == ["What?"]
     assert calls[0]["host"] == "localhost"
@@ -115,21 +207,31 @@ def test_ollama_endpoint_uses_context_and_citations(monkeypatch, tmp_path, ollam
     assert len(context["history"]) == 2
     assert context["passages"][0]["source"] == source
     assert "search_query" in calls[1]["body"]["messages"][0]["content"]
-    retry_context = json.loads(calls[3]["body"]["messages"][1]["content"])
+    retry_context = json.loads(calls[4]["body"]["messages"][1]["content"])
     assert len(retry_context["history"]) == 4
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [("status", 503), ("done", False), ("done_reason", "length"),
-     ("role", "user"), ("content", "bad json"), ("content", "{}")],
+    ("field", "value", "message"),
+    [("status", 503, "Ollama returned HTTP 503."),
+     ("done", False, "Ollama did not complete the response."),
+     ("done_reason", "length", "Ollama stopped because the output token limit was reached."),
+     ("done_reason", "private reason", "Ollama stopped for an unexpected reason."),
+     ("role", "user", "Ollama returned an unexpected message role."),
+     ("content", "bad json", "Ollama returned answer content that is not valid JSON."),
+     ("content", "{}", "Ollama answer schema validation failed (3 errors; field parts; type missing)."),
+     ("content", '{"parts": [], "unanswered": [], "search_query": null, "private key": 1}',
+      "Ollama answer schema validation failed (1 errors; field unknown field; type extra_forbidden)."),
+     ("raw", b"bad json", "Ollama returned a response that is not valid JSON."),
+     ("raw", b"{}", "Ollama returned a malformed response envelope.")],
 )
-def test_invalid_ollama_response_is_translated(monkeypatch, ollama_http, field, value):
+def test_invalid_ollama_response_is_translated(monkeypatch, ollama_http, field, value, message):
     _, result = ollama_http
     result[field] = value
     monkeypatch.delenv("INTELLIDOC_OLLAMA_MODEL", raising=False)
-    with pytest.raises(GenerationError):
+    with pytest.raises(GenerationError) as error:
         OllamaAnswers("http://localhost:11434").generate("q", [], [], allow_search=False)
+    assert str(error.value) == message
 
 
 def test_host_validation_default_model_and_transport_failure(monkeypatch, ollama_http):
@@ -146,10 +248,17 @@ def test_host_validation_default_model_and_transport_failure(monkeypatch, ollama
         with pytest.raises(GenerationError):
             OllamaAnswers(host).generate("q", [], [], allow_search=False)
 
-    def unavailable(*args, **kwargs):
-        raise OSError("private detail")
+    for failure, message in [
+        (TimeoutError("private detail"), "Ollama request timed out."),
+        (ConnectionError("private detail"), "Ollama connection failed."),
+        (OSError("private detail"), "Ollama request failed."),
+        (http.client.HTTPException("private detail"), "Ollama HTTP communication failed."),
+    ]:
+        def unavailable(*args, **kwargs):
+            raise failure
 
-    monkeypatch.setattr("app.ollama_answers.http.client.HTTPConnection", unavailable)
-    with pytest.raises(GenerationError) as error:
-        OllamaAnswers("localhost:11434").generate("q", [], [], allow_search=False)
-    assert "private detail" not in str(error.value)
+        monkeypatch.setattr("app.ollama_answers.http.client.HTTPConnection", unavailable)
+        with pytest.raises(GenerationError) as error:
+            OllamaAnswers("localhost:11434").generate("q", [], [], allow_search=False)
+        assert str(error.value) == message
+        assert "private detail" not in str(error.value)

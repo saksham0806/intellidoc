@@ -16,19 +16,35 @@ See the [project roadmap](ROADMAP.md) for the planned multi-PDF RAG workflow, [a
 
 The locked PyTorch and Torchvision wheels support Linux with glibc 2.28 or newer on x86-64 and ARM64, Windows x86-64, and macOS 14 or newer on Apple silicon.
 
-## Install
+## Install dependencies
 
-Start in the repository root.
+From the repository root, install the frontend dependencies once.
 
 ```sh
-cd backend
-uv sync --locked
-cd ../frontend
-npm ci
+npm --prefix frontend ci
 ```
 
-uv installs PyTorch from its CPU index on Linux and Windows. On macOS it uses the PyTorch wheels on PyPI.
-The backend environment uses about 1.5 GiB on this Linux system, excluding downloads, caches, Docker images, and model weights.
+The backend launcher installs the locked Python dependencies on first start. The CPU environment uses about 1.5 GiB on this Linux system, excluding downloads, caches, Docker images, and model weights. Linux x86-64 NVIDIA hosts can use the [CUDA reranker](#cuda-reranking).
+
+## Configuration
+
+Edit [config.json](config.json) at the project root. The `_comments` section explains each setting and its valid values. The launcher and backend read the same file and skip that section.
+
+| Setting | Values and behavior |
+| --- | --- |
+| `embeddings_device` | `cpu` or `cuda`. The launcher selects the matching MiniLM container. |
+| `reranker_device` | `auto`, `cpu`, or `cuda`. On Linux x86-64, `auto` reuses the separate CUDA environment if present and uses CUDA when PyTorch can access an NVIDIA GPU. `cuda` selects the CUDA packages and requires GPU access. |
+| `chat_provider` | `auto`, `ollama`, or `openai`. In `auto`, a nonblank Ollama host selects Ollama. Otherwise the backend selects OpenAI. |
+| `ollama_host`, `ollama_model`, `openai_model` | Ollama address and provider model IDs. Explicit Ollama mode defaults to `http://localhost:11434` when the host is blank. |
+| `max_upload_bytes` | Maximum size of the entire multipart upload in bytes. Defaults to 64 MiB. |
+
+Keep `OPENAI_API_KEY` in `backend/.env` or the process environment. The launcher loads `backend/cache.env` and then `backend/.env` when present. Existing `OLLAMA_HOST`, `INTELLIDOC_OLLAMA_MODEL`, `INTELLIDOC_OPENAI_MODEL`, and `INTELLIDOC_MAX_UPLOAD_BYTES` environment variables override the corresponding JSON fields.
+
+For local chat, set `chat_provider` to `ollama` and choose an installed model tag in `ollama_model`. Start the Ollama service before sending a question. Use `ollama serve` in another terminal if you manage it manually, and `ollama list` to check the model tag. For OpenAI, set `chat_provider` to `openai`, select `openai_model`, and supply `OPENAI_API_KEY` through the environment.
+
+For GPU embeddings, complete the [one-time NVIDIA Docker setup](#cuda-embeddings), then set `embeddings_device` to `cuda`. Set `reranker_device` to `cuda` to select the GPU PyTorch environment, or use `auto` to reuse it once installed. Set both device fields to `cpu` for a CPU-only run.
+
+Run `python run.py backend --dry-run` or `python run.py services --dry-run` from the repository root to preview the selected startup command. After changing embeddings, run `python run.py services` again and start a fresh PDF set. Apply backend settings by stopping and restarting the API. A backend restart clears the active PDF set and chat history.
 
 ## Project storage
 
@@ -41,29 +57,35 @@ Paths below are relative to the repository root. Run uv commands from `backend/`
 | PDF uploads awaiting processing | `data/ingestions/<set_id>/` |
 | Model weights and library caches | `local_cache/huggingface/`, `local_cache/docling/`, `local_cache/torch/`, `local_cache/xdg/` |
 | Package downloads | `local_cache/uv/`, `local_cache/npm/` |
-| Installed dependencies | `backend/.venv/`, `frontend/node_modules/` |
+| Installed dependencies | `backend/.venv/` (CPU), `local_cache/backend-cuda/` (CUDA), `frontend/node_modules/` |
 
 The repository ignores `data/` and `local_cache/`. Docker Engine manages its own images, container layers, and logs in its host storage. The MiniLM weights ship inside the embedding image.
 
-## Start
+## Start the whole app
 
-Open two terminals from the repository root. The frontend and API health check can run before Docker is installed.
-
-Start the API in the first terminal.
+Complete [installation](#install-dependencies) and [configuration](#configuration) first. Start Docker Engine, then run these commands from the repository root to start Weaviate and embeddings in the background. Wait for the readiness check to succeed.
 
 ```sh
-cd backend
-uv run --locked --env-file cache.env uvicorn app.main:app --host 127.0.0.1 --port 8000
+python run.py services
+curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/v1/.well-known/ready
 ```
 
-Start the frontend in the second terminal.
+Start the API from the repository root and leave it running in that terminal.
+
+```sh
+python run.py backend
+```
+
+In a second terminal, start the frontend from the repository root.
 
 ```sh
 cd frontend
 npm run dev
 ```
 
-The frontend is at <http://127.0.0.1:5173>, API documentation is at <http://127.0.0.1:8000/docs>, and the health endpoint is at <http://127.0.0.1:8000/api/health>. The frontend checks API health and proxies `/api` requests to the local backend.
+Open <http://127.0.0.1:5173> and upload searchable PDFs. Wait for the set to be ready before asking a question. Check <http://127.0.0.1:8000/api/health> for `{"status":"ok"}` or open <http://127.0.0.1:8000/docs> for the API reference. The frontend proxies `/api` requests to the local backend.
+
+To stop the app, press Ctrl+C in the frontend and API terminals, then run `docker compose stop` from the repository root.
 
 ### Frontend workspace
 
@@ -77,11 +99,11 @@ The layout supports a collapsible sidebar, a mobile sidebar drawer, and light an
 
 ## Ingest a PDF set
 
-Start the API with one worker using the command above, then start the [Weaviate and embedding services](#weaviate-and-embeddings). On first use, Docling and the MiniLM tokenizer need their model files in the project caches or network access to download them.
+Start the API and Docker services using the [startup commands](#start-the-whole-app) before uploading. On first use, Docling and the MiniLM tokenizer need their model files in the project caches or network access to download them.
 
 After an API restart, old set IDs return `404`. Before accepting its first valid upload, the new process clears stale IntelliDoc upload directories and Weaviate collections from interrupted runs. Keep one API process per project data directory and Weaviate instance. If cleanup returns `503`, restore Weaviate if needed and retry the upload.
 
-Upload one or more PDFs in a single request. The default limit is 64 MiB for the entire multipart body. Set `INTELLIDOC_MAX_UPLOAD_BYTES` in the API environment to change it.
+Upload one or more PDFs in a single request. Set `max_upload_bytes` in `config.json` to change the multipart size limit.
 
 ```sh
 curl -i http://127.0.0.1:8000/api/ingestions \
@@ -115,20 +137,29 @@ uv run --locked --env-file cache.env docling ../path/to/document.pdf --to md --d
 
 ## Weaviate and embeddings
 
-Once Docker is ready, start Weaviate and the embedding service from the repository root. Docker downloads both images on first startup.
+The [startup command](#start-the-whole-app) starts both services and applies the Compose override when `embeddings_device` is `cuda`. Docker downloads the selected images on first startup.
 
-```sh
-docker compose up -d
-curl --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8080/v1/.well-known/ready
-```
-
-Weaviate exposes HTTP on port 8080 and gRPC on port 50051. Both bind to loopback for anonymous local access. The embedding service is internal to the Compose network. Run `docker compose stop` to stop both services. The database files persist in `data/weaviate/`.
+Weaviate exposes HTTP on port 8080 and gRPC on port 50051. Both bind to loopback for anonymous local access. The embedding service is internal to the Compose network. The database files persist in `data/weaviate/`.
 
 For an installation that already indexed documents with the previous Compose file, stop Weaviate and copy the contents of its `weaviate_data` volume into an empty `data/weaviate/`, preserving file ownership, before starting this configuration. A fresh installation can start directly.
 
 The ONNX image runs `sentence-transformers/all-MiniLM-L6-v2` on ARM64 or on AMD64 CPUs with AVX2. It produces 384-dimensional embeddings. [Weaviate Transformers embeddings guide](https://docs.weaviate.io/weaviate/model-providers/transformers/embeddings)
 
 The API creates a collection for each accepted set when indexing begins. Its named `content` vector embeds the chunk text. Each object retains its chunk ID, document ID, filename, and contributing page numbers.
+
+### CUDA embeddings
+
+On a Linux NVIDIA host, install and configure the NVIDIA Container Toolkit before starting GPU embeddings. On Arch Linux or CachyOS, run these commands in a host terminal. Restarting Docker can interrupt other running containers. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker)
+
+```sh
+sudo pacman -S --needed nvidia-container-toolkit
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
+```
+
+Set `embeddings_device` to `cuda` in `config.json` and use the [normal startup commands](#start-the-whole-app). To inspect the CUDA embedding service from the repository root, run `docker compose -f compose.yaml -f compose.cuda.yaml logs embeddings`.
+
+Start a fresh PDF set after changing the embedding service so document and query vectors use the same runtime. Check `nvidia-smi` while indexing PDFs to verify that the embedding process is using the GPU. Weaviate still runs its hybrid index search on the CPU.
 
 ## Retrieve passages
 
@@ -140,25 +171,27 @@ curl -X POST "http://127.0.0.1:8000/api/ingestions/$set_id/retrieve" \
   -d '{"question":"Which form is required and when is it due?"}'
 ```
 
-The [retrieval design](ROADMAP.md#retrieval-design) combines BM25F and vector search on the named `content` vector, then reranks candidates locally with `cross-encoder/ms-marco-MiniLM-L6-v2` on CPU using the backend's existing Transformers and Torch dependencies. The initial hybrid fusion weights are equal.
+The [retrieval design](ROADMAP.md#retrieval-design) combines BM25F and vector search on the named `content` vector, then reranks candidates locally with `cross-encoder/ms-marco-MiniLM-L6-v2` using Transformers and PyTorch. The initial hybrid fusion weights are equal.
 
 The first retrieval returning candidates needs network access to download missing cross-encoder files; subsequent runs use files cached under `local_cache/huggingface` through `backend/cache.env`.
 
 The offline retrieval tests use fakes for the vector search and reranker. The live two-PDF acceptance check requires Weaviate and its embedding service from the Compose setup above, plus the local cross-encoder weights. Upload two searchable PDFs whose supporting passages jointly answer one question, wait for `ready`, then confirm both filenames and page numbers appear in the returned chunks.
 
+### CUDA reranking
+
+On Linux x86-64 with a driver that supports CUDA 13, set `reranker_device` to `cuda` in `config.json`. Stop the current backend before using the [normal startup command](#start-the-whole-app) on the same port. The launcher installs the optional CUDA packages into `local_cache/backend-cuda/` on the first run.
+
+The CUDA PyTorch wheels access the host driver directly. Docker's NVIDIA toolkit is required only for the separate embeddings container.
+
 ## Chat
 
-To use Ollama, set its server address in the terminal where you start the backend. Choose a model already installed on that server that supports structured outputs.
+To use Ollama, set `chat_provider` to `ollama`, and set `ollama_host` for a server other than the local default. Choose an installed model that supports structured outputs in `ollama_model`. The model defaults to `lc32-3.5-9b:latest`. If the server or model is unavailable, chat returns `503`.
 
-```sh
-export OLLAMA_HOST=http://localhost:11434
-```
+For a chat `503`, find the backend's `Chat failed` warning with the same set ID as the request URL. The warning gives the turn number, elapsed time, failed step and reason when available. It omits question text, PDF passages and model output. Ollama can return `200` before IntelliDoc checks the answer format and citations. A failed chat turn leaves the active PDF set and successful turns available for a retry.
 
-The model defaults to `lc32-3.5-9b:latest`. Set `INTELLIDOC_OLLAMA_MODEL` to choose another installed tag. Restart the backend after changing providers. A nonblank `OLLAMA_HOST` selects Ollama even when an OpenAI key is present. If the Ollama server or model is unavailable, chat returns `503`.
+For OpenAI, select `openai`, set `openai_model`, and supply `OPENAI_API_KEY` through the environment. The model must support Structured Outputs in the Responses API. The selected provider receives the question, conversation context, and up to 10 PDF passages per call.
 
-With `OLLAMA_HOST` unset or blank, set both `OPENAI_API_KEY` and `INTELLIDOC_OPENAI_MODEL` for OpenAI. That model must support Structured Outputs in the Responses API. The selected provider receives the question, conversation context, and up to 10 PDF passages per call.
-
-Chat history lasts for the active set. Each successful request adds a complete user and assistant turn. Follow-ups can reuse the previous turn's passages or recall a page cited earlier in the conversation. When a question also needs new evidence, chat searches once and combines relevant earlier passages with fresh results, up to 10 passages per model call. Concurrent chat requests for one set return `409`.
+Chat history lasts for the active set. Each successful request adds a complete user and assistant turn. Follow-ups can reuse the previous turn's passages or recall a page cited earlier in the conversation. When a question also needs new evidence, chat searches once and combines relevant earlier passages with fresh results, up to 10 passages per model call. If the model reports missing evidence without supplying a search query, IntelliDoc searches using the current and previous user questions. The final model call receives the conversation, earlier PDF evidence, and new passages, and its answer goes through citation validation. Concurrent chat requests for one set return `409`.
 
 ```sh
 curl -X POST "http://127.0.0.1:8000/api/ingestions/$set_id/chat" \
@@ -205,4 +238,4 @@ cd ../frontend
 npm run build
 ```
 
-The backend suite exercises upload, scan replacement, retrieval, cited chat follow-ups, and set cleanup through the FastAPI routes using in-memory service fakes. The live two-PDF check also exercises Docling, Weaviate and its embedding service, and the CPU reranker. Live chat requires access to the configured Ollama or OpenAI model.
+The backend suite exercises upload, scan replacement, retrieval, cited chat follow-ups, and set cleanup through the FastAPI routes using in-memory service fakes. The live two-PDF check also exercises Docling, Weaviate and its embedding service, and the reranker. Live chat requires access to the configured Ollama or OpenAI model.

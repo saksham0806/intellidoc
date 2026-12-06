@@ -7,6 +7,7 @@ from copy import deepcopy
 from itertools import chain
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -180,9 +181,11 @@ class IngestionStore:
                     self._get(set_id)
                     if self._snapshot()["status"] != "ready":
                         raise IngestionError(409, "conflict", "The ingestion set is not ready.")
+                started = monotonic()
+                turn = len(self._history) // 2 + 1
                 try:
                     if self.answer_generator is None:
-                        raise GenerationError("Answer generation is unavailable")
+                        raise GenerationError("answer generation: No provider is configured.")
                     result, passages = answer_turn(
                         question,
                         self._history,
@@ -204,7 +207,11 @@ class IngestionStore:
                     self._passages = passages
                     return result
                 except Exception as exc:
-                    logger.warning("Chat failed (%s)", type(exc).__name__)
+                    reason = str(exc) if isinstance(exc, GenerationError) else type(exc).__name__
+                    logger.warning(
+                        "Chat failed set_id=%s turn=%d elapsed=%.2fs: %s",
+                        set_id, turn, monotonic() - started, reason,
+                    )
                     raise IngestionError(503, "unavailable", "Chat is unavailable.") from exc
         finally:
             self._chat_lock.release()

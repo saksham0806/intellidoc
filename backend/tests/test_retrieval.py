@@ -6,6 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -151,12 +152,19 @@ def test_endpoint_validates_request_and_set_state(tmp_path, monkeypatch):
     store.close()
 
 
-def test_scores_batches_without_loading_a_model(monkeypatch):
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_scores_batches_without_loading_a_model(monkeypatch, device):
     batches = []
+    devices = []
+
+    class Batch(dict):
+        def to(self, target):
+            devices.append(target)
+            return self
 
     def tokenize(questions, texts, **kwargs):
         batches.append((questions, texts, kwargs))
-        return {"texts": texts}
+        return Batch(texts=texts)
 
     class Logits:
         def __init__(self, texts):
@@ -172,6 +180,7 @@ def test_scores_batches_without_loading_a_model(monkeypatch):
     def model(texts):
         return SimpleNamespace(logits=Logits(texts))
 
+    model.device = device
     monkeypatch.setattr(retrieval, "_model", lambda: (tokenize, model))
     monkeypatch.setitem(
         sys.modules, "torch", SimpleNamespace(inference_mode=nullcontext)
@@ -180,10 +189,83 @@ def test_scores_batches_without_loading_a_model(monkeypatch):
         map(float, range(17))
     )
     assert [len(batch[1]) for batch in batches] == [8, 8, 1]
+    assert devices == [device, device, device]
     assert all(batch[0] == ["q"] * len(batch[1]) for batch in batches)
     assert all(
         batch[2]["max_length"] == 512 and batch[2]["truncation"] for batch in batches
     )
+
+
+@pytest.mark.parametrize(("cuda_available", "device"), [(True, "cuda"), (False, "cpu")])
+def test_reranker_device_follows_cuda_availability(monkeypatch, cuda_available, device):
+    loaded = []
+
+    class Model:
+        def to(self, target):
+            loaded.append(target)
+            return self
+
+        def eval(self):
+            pass
+
+    transformer = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda _: object()),
+        AutoModelForSequenceClassification=SimpleNamespace(from_pretrained=lambda _: Model()),
+    )
+    monkeypatch.setitem(sys.modules, "transformers", transformer)
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: cuda_available))
+    )
+    retrieval._model.cache_clear()
+    try:
+        retrieval._model()
+        assert loaded == [device]
+    finally:
+        retrieval._model.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("configured", "available", "expected"),
+    [("cpu", True, "cpu"), ("cuda", True, "cuda"), ("auto", False, "cpu")],
+)
+def test_reranker_device_obeys_configuration(monkeypatch, configured, available, expected):
+    loaded = []
+
+    class Model:
+        def to(self, target):
+            loaded.append(target)
+            return self
+
+        def eval(self):
+            pass
+
+    monkeypatch.setattr(retrieval, "get_config", lambda: SimpleNamespace(reranker_device=configured))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: available)))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda _: object()),
+        AutoModelForSequenceClassification=SimpleNamespace(from_pretrained=lambda _: Model()),
+    ))
+    retrieval._model.cache_clear()
+    try:
+        retrieval._model()
+        assert loaded == [expected]
+    finally:
+        retrieval._model.cache_clear()
+
+
+def test_explicit_cuda_unavailable_reports_configuration_error(monkeypatch):
+    monkeypatch.setattr(retrieval, "get_config", lambda: SimpleNamespace(reranker_device="cuda"))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda _: object()),
+        AutoModelForSequenceClassification=SimpleNamespace(from_pretrained=lambda _: object()),
+    ))
+    retrieval._model.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="CUDA.*unavailable"):
+            retrieval._model()
+    finally:
+        retrieval._model.cache_clear()
 
 
 def test_empty_search_does_not_score(monkeypatch):

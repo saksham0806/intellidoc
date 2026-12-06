@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from .config import get_config
 from .ingestion import IngestionError
 
 router = APIRouter()
@@ -85,7 +86,7 @@ async def _upload_form(request: Request, field: str, multiple: bool) -> FormData
         raise IngestionError(422, "invalid_request", "Expected multipart form data.")
 
     try:
-        limit = int(os.environ.get("INTELLIDOC_MAX_UPLOAD_BYTES", str(64 * 1024 * 1024)))
+        limit = int(os.environ.get("INTELLIDOC_MAX_UPLOAD_BYTES", str(get_config().max_upload_bytes)))
         if limit <= 0:
             raise ValueError("Upload limit must be positive.")
     except ValueError as exc:
