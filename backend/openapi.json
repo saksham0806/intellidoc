@@ -1,0 +1,207 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "IntelliDoc API contract",
+    "version": "0.1.0",
+    "description": "Contract for one temporary PDF set. Health, ingestion, retrieval, and conversational chat are implemented. After restart, old set IDs are invalid. The first valid upload also clears stale storage owned by IntelliDoc before accepting a set. If cleanup fails, the upload returns 503 and can be retried."
+  },
+  "paths": {
+    "/api/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "API process is available.",
+            "content": {"application/json": {"schema": {"type": "object", "required": ["status"], "properties": {"status": {"const": "ok"}}}}}
+          }
+        }
+      }
+    },
+    "/api/ingestions": {
+      "post": {
+        "operationId": "createIngestion",
+        "summary": "Create the active PDF set",
+        "description": "Accept one or more PDFs for asynchronous extraction, chunking and indexing. Missing or malformed multipart input, unsupported media, or an oversized request rejects the whole batch without creating or changing a set. After acceptance, a corrupt PDF or one requiring OCR fails its document slot asynchronously and can be replaced. One set may be active at a time. Delete the current set before creating another. If deletion returns 503, cleanup is pending and new sets remain blocked until DELETE succeeds. Set and document IDs are opaque. Restarting the backend invalidates the set and its conversation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {"type": "object", "required": ["files"], "properties": {"files": {"type": "array", "minItems": 1, "items": {"type": "string", "format": "binary", "contentMediaType": "application/pdf"}}}},
+              "encoding": {"files": {"contentType": "application/pdf"}}
+            }
+          }
+        },
+        "responses": {
+          "202": {"description": "Set accepted. Poll the Location URI until all documents are ready or a document fails.", "headers": {"Location": {"required": true, "description": "Status URI of the accepted set.", "schema": {"type": "string", "format": "uri-reference"}}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ingestion"}}}},
+          "409": {"description": "A set is already active. Use Location to inspect or delete it before creating another set.", "headers": {"Location": {"required": true, "description": "Status URI of the active set.", "schema": {"type": "string", "format": "uri-reference"}}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "413": {"$ref": "#/components/responses/TooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMedia"},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/ingestions/{set_id}": {
+      "parameters": [{"$ref": "#/components/parameters/SetId"}],
+      "get": {
+        "operationId": "getIngestion",
+        "summary": "Get set and document processing status",
+        "responses": {
+          "200": {"description": "Current status. While deletion is pending after a 503 response, the set and every document have status failed, and each document error has code deletion_pending. Retry DELETE to continue cleanup.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ingestion"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "operationId": "deleteIngestion",
+        "summary": "End the current set",
+        "description": "Clear the set, uploaded files, extracted content, indexed chunks and conversation. A successful response confirms cleanup. Requests using this set ID then return 404. If cleanup returns 503, the set remains active with deletion_pending errors on every document; retry DELETE to continue cleanup. New sets and document replacements remain blocked until cleanup succeeds.",
+        "responses": {
+          "204": {"description": "Set and associated data cleared."},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/ingestions/{set_id}/documents/{document_id}": {
+      "parameters": [{"$ref": "#/components/parameters/SetId"}, {"$ref": "#/components/parameters/DocumentId"}],
+      "put": {
+        "operationId": "replaceDocument",
+        "summary": "Replace one failed PDF",
+        "description": "Only a failed document can be replaced while the set is not being deleted. Other documents remain in the set. Malformed multipart input, unsupported media, or an oversized request leaves the failed slot and set unchanged. Once accepted, a corrupt PDF or one requiring OCR fails the slot asynchronously. The replacement retains its document ID and returns to processing. A set is ready only when every document is ready. Replacements are blocked while deletion is pending.",
+        "requestBody": {
+          "required": true,
+          "content": {"multipart/form-data": {"schema": {"type": "object", "required": ["file"], "properties": {"file": {"type": "string", "format": "binary", "contentMediaType": "application/pdf"}}}, "encoding": {"file": {"contentType": "application/pdf"}}}}
+        },
+        "responses": {
+          "202": {"description": "Replacement accepted.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ingestion"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "413": {"$ref": "#/components/responses/TooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMedia"},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/ingestions/{set_id}/retrieve": {
+      "parameters": [{"$ref": "#/components/parameters/SetId"}],
+      "post": {
+        "operationId": "retrieve",
+        "summary": "Search and rerank PDF chunks",
+        "description": "Search the ready active set with the supplied standalone question. Return source metadata for up to 40 unique candidate chunks in hybrid rank order, then the first min(10, candidate count) chunks with text in reranked order. This operation does not add a chat turn.",
+        "requestBody": {"$ref": "#/components/requestBodies/Question"},
+        "responses": {
+          "200": {"description": "Retrieval results, including an empty result when no chunks match.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Retrieval"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/api/ingestions/{set_id}/chat": {
+      "parameters": [{"$ref": "#/components/parameters/SetId"}],
+      "post": {
+        "operationId": "chat",
+        "summary": "Ask a question about the active set",
+        "description": "The server retains conversation history and PDF evidence for this set. It reuses supporting passages where sufficient and searches when more evidence is needed. Only successful requests append a complete user and assistant turn. Concurrent chat requests for a set return 409. Each cited statement identifies its supporting pages from the PDF evidence used for this turn. For conflicts cite both applicable versions and prefer the newest when its order is established. If recency cannot be determined, report both findings and the uncertainty.",
+        "requestBody": {"$ref": "#/components/requestBodies/Question"},
+        "responses": {
+          "200": {"description": "Answer with cited statements and any unanswered parts.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChatAnswer"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "422": {"$ref": "#/components/responses/InvalidRequest"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "SetId": {"name": "set_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}, "description": "ID of the currently active set."},
+      "DocumentId": {"name": "document_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+    },
+    "requestBodies": {
+      "Question": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["question"], "properties": {"question": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "The question must contain a non-whitespace character."}}}}}}
+    },
+    "responses": {
+      "NotFound": {"description": "The set is absent or stale, or the document ID does not belong to it.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "Conflict": {"description": "The operation conflicts with the active set or its state, for example the set is not ready, a replacement target has not failed, cleanup is pending, or another chat is in progress.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "TooLarge": {"description": "The upload exceeds the configured limit.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "UnsupportedMedia": {"description": "An upload is not a PDF.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "InvalidRequest": {"description": "Required input is absent, malformed, or invalid.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "Unavailable": {"description": "A required processing, retrieval, generation, or cleanup service is unavailable. If DELETE returns 503, inspect the set with GET and retry DELETE to continue cleanup.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+    },
+    "schemas": {
+      "Error": {"type": "object", "additionalProperties": false, "required": ["code", "message"], "properties": {"code": {"type": "string"}, "message": {"type": "string"}}},
+      "Ingestion": {
+        "type": "object", "additionalProperties": false,
+        "required": ["set_id", "status", "documents"],
+        "properties": {
+          "set_id": {"type": "string", "minLength": 1},
+      "status": {"type": "string", "enum": ["processing", "failed", "ready"], "description": "Ready means all documents are indexed. Failed means at least one document requires replacement, or deletion is pending. During pending deletion, every document is failed with an error code of deletion_pending. Processing means work remains and no document has failed."},
+          "documents": {"type": "array", "minItems": 1, "items": {"$ref": "#/components/schemas/Document"}}
+        }
+      },
+      "Document": {
+        "type": "object", "additionalProperties": false,
+        "required": ["document_id", "filename", "status", "error"],
+        "allOf": [{"if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]}, "then": {"properties": {"error": {"$ref": "#/components/schemas/Error"}}}, "else": {"properties": {"error": {"type": "null"}}}}],
+        "properties": {
+          "document_id": {"type": "string", "minLength": 1},
+          "filename": {"type": "string", "minLength": 1},
+          "status": {"type": "string", "enum": ["processing", "failed", "ready"]},
+          "error": {"description": "For failed documents, a reason and reupload guidance, or the code deletion_pending while set cleanup is incomplete. Null otherwise.", "oneOf": [{"$ref": "#/components/schemas/Error"}, {"type": "null"}]}
+        }
+      },
+      "Source": {
+        "type": "object", "additionalProperties": false,
+        "required": ["chunk_id", "document_id", "filename", "pages"],
+        "properties": {
+          "chunk_id": {"type": "string", "minLength": 1},
+          "document_id": {"type": "string", "minLength": 1},
+          "filename": {"type": "string", "minLength": 1},
+          "pages": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}, "description": "One-based PDF page numbers supporting the cited passage."}
+        }
+      },
+      "Chunk": {
+        "type": "object", "additionalProperties": false,
+        "required": ["source", "text"],
+        "properties": {"source": {"$ref": "#/components/schemas/Source"}, "text": {"type": "string", "minLength": 1}}
+      },
+      "Retrieval": {
+        "type": "object", "additionalProperties": false,
+        "required": ["candidates", "chunks"],
+        "description": "Candidates are source metadata in hybrid rank order with unique chunk IDs. Chunks contain source metadata and text in reranked order, with unique chunk IDs drawn from candidates. Chunks contains min(10, candidate count) entries.",
+        "properties": {
+          "candidates": {"type": "array", "maxItems": 40, "items": {"$ref": "#/components/schemas/Source"}},
+          "chunks": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/Chunk"}}
+        }
+      },
+      "AnswerPart": {
+        "type": "object", "additionalProperties": false,
+        "required": ["text", "citations"],
+        "properties": {
+          "text": {"type": "string", "minLength": 1, "description": "One supported statement, including any source conflict or version context."},
+          "citations": {"type": "array", "minItems": 1, "items": {"$ref": "#/components/schemas/Source"}}
+        }
+      },
+      "ChatAnswer": {
+        "type": "object", "additionalProperties": false,
+        "required": ["status", "parts", "unanswered", "evidence"],
+        "description": "Complete answers have supported parts and no unanswered items. Partial answers have both. Insufficient-evidence answers have no supported parts and describe the unanswered question.",
+        "allOf": [
+          {"if": {"properties": {"status": {"const": "complete"}}, "required": ["status"]}, "then": {"properties": {"parts": {"minItems": 1}, "unanswered": {"maxItems": 0}}}},
+          {"if": {"properties": {"status": {"const": "partial"}}, "required": ["status"]}, "then": {"properties": {"parts": {"minItems": 1}, "unanswered": {"minItems": 1}}}},
+          {"if": {"properties": {"status": {"const": "insufficient_evidence"}}, "required": ["status"]}, "then": {"properties": {"parts": {"maxItems": 0}, "unanswered": {"minItems": 1}}}}
+        ],
+        "properties": {
+          "status": {"type": "string", "enum": ["complete", "partial", "insufficient_evidence"]},
+          "parts": {"type": "array", "items": {"$ref": "#/components/schemas/AnswerPart"}},
+          "unanswered": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "evidence": {"type": "string", "enum": ["reused", "searched"], "description": "Whether the turn reused prior evidence only or performed a new search."}
+        }
+      }
+    }
+  }
+}

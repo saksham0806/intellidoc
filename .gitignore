@@ -10,3 +10,11 @@ dist/
 !.env.example
 data/
 local_cache/
+
+# Local instructions, coordination records, and workstation settings
+AGENTS.md
+decisions.md
+/.agent/
+/.agents/
+/.codex/
+/.aws/
